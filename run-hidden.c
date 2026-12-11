@@ -56,6 +56,21 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 /* text and error output */
 
+/*
+ * The console std handles of a private console we freed. Touching a handle
+ * of a destroyed console - even a type query - gets the process terminated
+ * with STATUS_CONTROL_C_EXIT, so after the drop these values must never be
+ * passed to an API again.
+ */
+static int   console_dropped = 0;
+static HANDLE freed_std[3];
+
+static int is_freed_console_handle(HANDLE h)
+{
+    return console_dropped &&
+        (h == freed_std[0] || h == freed_std[1] || h == freed_std[2]);
+}
+
 static void write_text(HANDLE h, const wchar_t *s)
 {
     char *buf;
@@ -63,6 +78,7 @@ static void write_text(HANDLE h, const wchar_t *s)
     DWORD wrote = 0;
 
     if (h == NULL || h == INVALID_HANDLE_VALUE || s == NULL) return;
+    if (is_freed_console_handle(h)) return;
     n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
     if (n <= 1) return;
     buf = (char *)malloc((size_t)n);
@@ -477,7 +493,7 @@ static HANDLE child_stdin(void)
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE dup = INVALID_HANDLE_VALUE;
 
-    if (in != NULL && in != INVALID_HANDLE_VALUE) {
+    if (in != NULL && in != INVALID_HANDLE_VALUE && !is_freed_console_handle(in)) {
         DWORD type = GetFileType(in);
 
         if ((type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK) &&
@@ -609,15 +625,22 @@ static int pump_output(HANDLE rd, HANDLE proc, logctx *lf)
 
 /*
  * Detach from a console window that exists only for run-hidden (launched by
- * double-clicking, a hidden script host or the task scheduler): once the
- * command is running nobody needs to see it. When the console is shared
- * with the invoking shell it is kept so diagnostics stay visible.
+ * double-clicking, a hidden script host or the task scheduler): nobody
+ * needs to see it, and the earlier it goes the less of it is ever visible.
+ * When the console is shared with the invoking shell it is kept so
+ * diagnostics stay visible.
  */
 static void drop_private_console(void)
 {
     DWORD list[1];
 
-    if (GetConsoleProcessList(list, 1) == 1) (void)FreeConsole();
+    if (GetConsoleProcessList(list, 1) != 1) return;
+
+    freed_std[0] = GetStdHandle(STD_INPUT_HANDLE);
+    freed_std[1] = GetStdHandle(STD_OUTPUT_HANDLE);
+    freed_std[2] = GetStdHandle(STD_ERROR_HANDLE);
+    (void)FreeConsole();
+    console_dropped = 1;
 }
 
 static int rh_main(void)
@@ -640,7 +663,12 @@ static int rh_main(void)
     lf.h = INVALID_HANDLE_VALUE;
     opt.keep = RH_KEEP_DEFAULT;
 
-    argc = split_cmdline((raw != NULL) ? raw : L"", &argv, &ends);
+    /* First thing: the window of a console made just for us is pure
+     * overhead, and it can only be dismissed once the process runs. */
+    drop_private_console();
+
+    if (raw == NULL) raw = L"";
+    argc = split_cmdline(raw, &argv, &ends);
 
     for (i = 1; i < argc; i++) {
         const wchar_t *a = argv[i];
@@ -783,8 +811,6 @@ static int rh_main(void)
         CloseHandle(nul_h);
         nul_h = INVALID_HANDLE_VALUE;
     }
-
-    drop_private_console();
 
     if (opt.detach) {
         rc = 0;
