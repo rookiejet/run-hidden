@@ -20,6 +20,10 @@ and a single 32 KiB buffer (committed on demand) for output capture.
     -d, --detach           do not wait: exit as soon as <command> has been
                            started. Its output then goes straight to <file>,
                            so rotation applies at startup only
+    -j, --job              tie the command's lifetime to run-hidden's:
+                           terminate the command and everything it started
+                           when run-hidden exits or is killed (for example
+                           by Task Scheduler). Not with --detach
     -h, --help             show this help
     -V, --version          show version
 
@@ -43,8 +47,15 @@ ever applied or rewritten by run-hidden.
   run-hidden's own redirected handles, so the caller's pipes close when
   run-hidden exits.
 - When a console window was created only for run-hidden itself (double
-  click, hidden script host, task scheduler), it is dropped once the
-  command is running. With an invoking console it is kept for diagnostics.
+  click, hidden script host, task scheduler), it is dropped as soon as
+  run-hidden starts, before anything else runs. With an invoking console
+  it is kept for diagnostics.
+- With `-j`/`--job`, the command and every process it started live only as
+  long as run-hidden: they run in a Windows job object with kill-on-close,
+  so terminating run-hidden (a Task Scheduler stop, a kill, a crash)
+  terminates them, and nothing survives run-hidden's own exit. If the host
+  forbids job assignment (a pre-Windows-8 process already inside a job),
+  run-hidden reports the problem and exits 3 rather than running unbound.
 - After the command exits, output is drained until the pipe closes. A
   descendant that outlives the command and keeps the output open cannot
   hold run-hidden hostage: if nothing arrives for 2 seconds, run-hidden
@@ -79,6 +90,8 @@ exits with code 3.
     echo hi | run-hidden -l pipe.log findstr.exe hi
 
     run-hidden --detach updater.exe /quiet
+
+    run-hidden --job --log C:\logs\updater.log updater.exe /quiet
 
 ## Building
 
@@ -116,9 +129,10 @@ builds `run-hidden.exe` and `tests/helper.exe` and runs
 `tests/run-tests.ps1` (Windows PowerShell 5.1 or later, no modules
 required). The suite covers exit codes, usage errors, output capture,
 argument round-trips, hidden-console behavior, stdin handling, rotation
-counts and boundaries, startup rotation, detach mode, and output draining
-when a detached grandchild outlives the command. The helper program
-exercises what a launched command experiences; it is not installed.
+counts and boundaries, startup rotation, detach mode, output draining when
+a detached grandchild outlives the command, and job-object lifetime tying
+(killing run-hidden terminates the command). The helper program exercises
+what a launched command experiences; it is not installed.
 
 ## Requirements
 

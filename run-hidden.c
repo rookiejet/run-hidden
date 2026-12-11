@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-#define RH_VERSION        L"1.0.0"
+#define RH_VERSION        L"1.1.0"
 #define RH_KEEP_DEFAULT   3u
 #define RH_PUMP_BUF       32768u
 #define RH_POLL_MS        20u
@@ -42,6 +42,7 @@ typedef struct {
     int                have_limit;
     int                have_keep;
     int                detach;
+    int                job;
 } options;
 
 typedef struct {
@@ -142,6 +143,11 @@ static void usage(HANDLE out)
         L"  -d, --detach           do not wait: exit as soon as <command> has\n",
         L"                         been started. Its output then goes straight\n",
         L"                         to <file>, so rotation applies at startup only\n",
+        L"  -j, --job              tie the command's lifetime to run-hidden's:\n",
+        L"                         terminate the command and everything it\n",
+        L"                         started when run-hidden exits or is killed\n",
+        L"                         (for example by Task Scheduler). Not with\n",
+        L"                         --detach\n",
         L"  -h, --help             show this help\n",
         L"  -V, --version          show version\n",
         L"\n",
@@ -504,13 +510,38 @@ static HANDLE child_stdin(void)
     return open_nul(GENERIC_READ);
 }
 
+/*
+ * A job object with kill-on-close: when the last run-hidden handle to the
+ * job goes away - normal exit, termination or crash - the operating system
+ * terminates every process in the job.
+ */
+static HANDLE create_job(void)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+
+    if (job == NULL) {
+        win32_error(L"cannot create job object");
+        return NULL;
+    }
+    ZeroMemory(&info, sizeof(info));
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                &info, sizeof(info))) {
+        win32_error(L"cannot configure job object");
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
+
 static int spawn_child(wchar_t *cmdline, HANDLE in_h, HANDLE out_h,
-                       HANDLE err_h, PROCESS_INFORMATION *pi)
+                       HANDLE err_h, HANDLE job, PROCESS_INFORMATION *pi)
 {
     STARTUPINFOEXW si;
     SIZE_T attr_size = 0;
     HANDLE list[3];
-    DWORD n = 0, i;
+    DWORD n = 0, i, flags;
     int ok;
 
     ZeroMemory(&si, sizeof(si));
@@ -554,14 +585,30 @@ static int spawn_child(wchar_t *cmdline, HANDLE in_h, HANDLE out_h,
         }
     }
 
-    ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE,
-                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+    flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+    if (job != NULL) flags |= CREATE_SUSPENDED;
+
+    ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags,
                         NULL, NULL, &si.StartupInfo, pi);
     DeleteProcThreadAttributeList(si.lpAttributeList);
     free(si.lpAttributeList);
     if (!ok) {
         win32_error(L"cannot start command");
         return 0;
+    }
+    if (job != NULL) {
+        /* Assign while the command is still suspended so that no part of
+         * it can start outside the job, then let it run. */
+        if (!AssignProcessToJobObject(job, pi->hProcess)) {
+            win32_error(L"cannot assign command to job object");
+            (void)TerminateProcess(pi->hProcess, RH_EXIT_INTERNAL);
+            CloseHandle(pi->hThread);
+            CloseHandle(pi->hProcess);
+            pi->hThread = NULL;
+            pi->hProcess = NULL;
+            return 0;
+        }
+        (void)ResumeThread(pi->hThread);
     }
     return 1;
 }
@@ -635,7 +682,6 @@ static void drop_private_console(void)
     DWORD list[1];
 
     if (GetConsoleProcessList(list, 1) != 1) return;
-
     freed_std[0] = GetStdHandle(STD_INPUT_HANDLE);
     freed_std[1] = GetStdHandle(STD_OUTPUT_HANDLE);
     freed_std[2] = GetStdHandle(STD_ERROR_HANDLE);
@@ -645,7 +691,7 @@ static void drop_private_console(void)
 
 static int rh_main(void)
 {
-    const wchar_t *raw = GetCommandLineW();
+    const wchar_t *raw;
     wchar_t **argv = NULL;
     size_t *ends = NULL;
     wchar_t *cmdline = NULL;
@@ -654,6 +700,7 @@ static int rh_main(void)
     PROCESS_INFORMATION pi;
     HANDLE rd = INVALID_HANDLE_VALUE, wr = INVALID_HANDLE_VALUE;
     HANDLE in_h = INVALID_HANDLE_VALUE, nul_h = INVALID_HANDLE_VALUE;
+    HANDLE job = NULL;
     int argc, i, cmd_index, rc = RH_EXIT_INTERNAL;
     DWORD code = 0;
 
@@ -667,6 +714,7 @@ static int rh_main(void)
      * overhead, and it can only be dismissed once the process runs. */
     drop_private_console();
 
+    raw = GetCommandLineW();
     if (raw == NULL) raw = L"";
     argc = split_cmdline(raw, &argv, &ends);
 
@@ -690,6 +738,10 @@ static int rh_main(void)
         }
         if (wcscmp(a, L"-d") == 0 || wcscmp(a, L"--detach") == 0) {
             opt.detach = 1;
+            continue;
+        }
+        if (wcscmp(a, L"-j") == 0 || wcscmp(a, L"--job") == 0) {
+            opt.job = 1;
             continue;
         }
         if (wcscmp(a, L"-l") == 0 || wcscmp(a, L"--log") == 0) {
@@ -734,6 +786,10 @@ static int rh_main(void)
     }
     if (opt.have_keep && !opt.have_limit) {
         errorf(L"run-hidden: --log-keep requires --log-size\n");
+        goto usage_fail;
+    }
+    if (opt.job && opt.detach) {
+        errorf(L"run-hidden: --job cannot be used with --detach\n");
         goto usage_fail;
     }
     cmd_index = i;
@@ -785,6 +841,11 @@ static int rh_main(void)
         }
     }
 
+    if (opt.job) {
+        job = create_job();
+        if (job == NULL) goto done;
+    }
+
     {
         HANDLE out_h, err_h;
 
@@ -795,7 +856,7 @@ static int rh_main(void)
         } else {
             out_h = err_h = wr;
         }
-        if (!spawn_child(cmdline, in_h, out_h, err_h, &pi)) goto done;
+        if (!spawn_child(cmdline, in_h, out_h, err_h, job, &pi)) goto done;
     }
 
     /* the child owns its copies of the inherited handles now */
@@ -834,6 +895,7 @@ done:
     free(cmdline);
     free(ends);
     free_cmdline(argv);
+    if (job != NULL) CloseHandle(job);   /* kills whatever is left in it */
     return rc;
 
 usage_fail:

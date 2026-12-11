@@ -62,7 +62,7 @@ Check 'help shows usage' ($r.Text -match 'Usage: run-hidden')
 
 $r = Run-RH @('--version')
 Check 'version exits 0' ($r.Exit -eq 0) "exit=$($r.Exit)"
-Check 'version shows number' ($r.Text -match 'run-hidden 1\.0\.0')
+Check 'version shows number' ($r.Text -match 'run-hidden 1\.1\.0')
 
 $r = Run-RH @()
 Check 'no arguments exits 2' ($r.Exit -eq 2) "exit=$($r.Exit)"
@@ -223,6 +223,32 @@ Check 'grandchild output is collected' ($r.Exit -eq 0 -and (Read-Log $log) -matc
 Check 'grandchild does not hold run-hidden hostage' ($sw.ElapsedMilliseconds -lt 6000) "ms=$($sw.ElapsedMilliseconds)"
 Start-Sleep -Milliseconds 1000
 Check 'grandchild ran to completion' (Test-Path $sentinel) 'sentinel missing'
+
+# --- job object -------------------------------------------------------
+
+# with --job the command dies when run-hidden is terminated
+$p = Start-Process -FilePath $rh -ArgumentList '--job', $hp, 'hold', '30000' -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 1200
+Check 'job: command is running under run-hidden' ($null -ne (Get-Process -Name helper -ErrorAction SilentlyContinue)) 'helper not running'
+Stop-Process -Id $p.Id -Force
+$gone = $false
+foreach ($i in 1..30) {
+    Start-Sleep -Milliseconds 100
+    if (-not (Get-Process -Name helper -ErrorAction SilentlyContinue)) { $gone = $true; break }
+}
+Check 'job: killing run-hidden terminates the command' $gone 'helper survived'
+
+# without --job the command outlives run-hidden
+$p = Start-Process -FilePath $rh -ArgumentList $hp, 'hold', '30000' -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 1200
+Stop-Process -Id $p.Id -Force
+Start-Sleep -Milliseconds 1500
+$alive = Get-Process -Name helper -ErrorAction SilentlyContinue
+Check 'command survives without --job' ($null -ne $alive) 'helper died unexpectedly'
+if ($alive) { Stop-Process -Id $alive.Id -Force }
+
+$r = Run-RH @('--job', '--detach', $hp, 'exit', '0')
+Check '--job with --detach exits 2' ($r.Exit -eq 2) "exit=$($r.Exit)"
 
 # --- summary ----------------------------------------------------------
 
