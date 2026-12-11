@@ -124,3 +124,10 @@ exercises what a launched command experiences; it is not installed.
 
 Windows Vista or later. No runtime dependencies beyond the OS and the C
 runtime of the toolchain used to build it.
+
+## License
+
+CC0 1.0 Universal. To the extent possible under law, all copyright and
+related rights to this work have been waived worldwide; see LICENSE for
+the full dedication, which includes a public license fallback should any
+part of the waiver be held invalid.
